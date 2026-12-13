@@ -12,6 +12,13 @@ import {
 } from "lucide-react";
 import { Modal } from "@/components/ui/Modal";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import { getErrorMessage } from "@/lib/errors";
+import {
+  createProductField,
+  deleteProductField,
+  reorderProductFields,
+  updateProductField,
+} from "@/lib/repositories/productFields";
 import {
   PRODUCT_FIELD_TYPES,
   PRODUCT_FIELD_TYPE_LABELS,
@@ -23,7 +30,11 @@ interface FieldManagerModalProps {
   open: boolean;
   onClose: () => void;
   fields: ProductFieldDTO[];
-  onFieldsChanged: (nextFields: ProductFieldDTO[], message: string) => void;
+  onFieldsChanged: (
+    nextFields: ProductFieldDTO[],
+    message: string,
+    deletedFieldKey?: string
+  ) => void;
 }
 
 export function FieldManagerModal({
@@ -99,28 +110,27 @@ export function FieldManagerModal({
 
     setSubmitting(true);
     try {
-      const url = editingField
-        ? `/api/product-fields/${editingField.id}`
-        : "/api/product-fields";
-      const method = editingField ? "PATCH" : "POST";
+      const savedField = editingField
+        ? await updateProductField(
+            editingField.id,
+            {
+              name: trimmedName,
+              type,
+              options: finalOptions,
+              required,
+            },
+            fields
+          )
+        : await createProductField(
+            {
+              name: trimmedName,
+              type,
+              options: finalOptions,
+              required,
+            },
+            fields
+          );
 
-      const res = await fetch(url, {
-        method,
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: trimmedName,
-          type,
-          options: finalOptions,
-          required,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || "Không thể lưu trường sản phẩm.");
-        return;
-      }
-
-      const savedField: ProductFieldDTO = data.field;
       const nextFields = editingField
         ? fields.map((f) => (f.id === savedField.id ? savedField : f))
         : [...fields, savedField];
@@ -132,8 +142,8 @@ export function FieldManagerModal({
           : `Đã thêm trường mới "${savedField.name}".`
       );
       resetForm();
-    } catch {
-      setError("Lỗi kết nối máy chủ. Vui lòng thử lại.");
+    } catch (err) {
+      setError(getErrorMessage(err, "Không thể lưu trường sản phẩm."));
     } finally {
       setSubmitting(false);
     }
@@ -146,23 +156,17 @@ export function FieldManagerModal({
     const reordered = [...fields];
     const [moved] = reordered.splice(index, 1);
     reordered.splice(targetIndex, 0, moved);
+    const optimistic = reordered.map((f, idx) => ({ ...f, sortOrder: idx }));
 
     setReordering(true);
     setError(null);
+    onFieldsChanged(optimistic, "Đã cập nhật thứ tự cột.");
+
     try {
-      const res = await fetch("/api/product-fields", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ orderedIds: reordered.map((f) => f.id) }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || "Không thể đổi thứ tự trường.");
-        return;
-      }
-      onFieldsChanged(data.fields, "Đã cập nhật thứ tự cột.");
-    } catch {
-      setError("Lỗi kết nối máy chủ.");
+      await reorderProductFields(optimistic.map((f) => f.id));
+    } catch (err) {
+      onFieldsChanged(fields, "Không thể đổi thứ tự cột.");
+      setError(getErrorMessage(err, "Không thể đổi thứ tự trường."));
     } finally {
       setReordering(false);
     }
@@ -172,22 +176,19 @@ export function FieldManagerModal({
     if (!deletingTarget) return;
     setDeleting(true);
     try {
-      const res = await fetch(`/api/product-fields/${deletingTarget.id}`, {
-        method: "DELETE",
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || "Không thể xóa trường.");
-        return;
-      }
+      await deleteProductField(deletingTarget.id);
       const nextFields = fields.filter((f) => f.id !== deletingTarget.id);
       if (editingField?.id === deletingTarget.id) {
         resetForm();
       }
-      onFieldsChanged(nextFields, `Đã xóa trường "${deletingTarget.name}".`);
+      onFieldsChanged(
+        nextFields,
+        `Đã xóa trường "${deletingTarget.name}".`,
+        deletingTarget.key
+      );
       setDeletingTarget(null);
-    } catch {
-      setError("Lỗi kết nối máy chủ.");
+    } catch (err) {
+      setError(getErrorMessage(err, "Không thể xóa trường."));
     } finally {
       setDeleting(false);
     }

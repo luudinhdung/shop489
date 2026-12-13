@@ -1,5 +1,5 @@
-import { AppError, throwIfSupabaseError } from "@/lib/api-utils";
-import { parseJsonSafe, slugifyFieldKey } from "@/lib/format";
+import { AppError, throwIfSupabaseError } from "@/lib/errors";
+import { generateId, parseJsonSafe, slugifyFieldKey } from "@/lib/format";
 import { supabase } from "@/lib/supabase";
 import {
   CustomDataMap,
@@ -74,22 +74,28 @@ export interface CreateProductFieldInput {
 }
 
 export async function createProductField(
-  input: CreateProductFieldInput
+  input: CreateProductFieldInput,
+  knownFields?: ProductFieldDTO[]
 ): Promise<ProductFieldDTO> {
   const name = input.name.trim();
   if (!name) {
     throw new AppError("Vui lòng nhập tên trường.", 400);
   }
 
-  const { data: existingData, error: existingErr } = await supabase
-    .from("product_fields")
-    .select("name, key, sortOrder");
-  throwIfSupabaseError(existingErr);
-
-  const existingFields = (existingData ?? []) as Pick<
-    ProductFieldRow,
-    "name" | "key" | "sortOrder"
-  >[];
+  let existingFields: { name: string; key: string; sortOrder: number }[];
+  if (knownFields) {
+    existingFields = knownFields;
+  } else {
+    const { data: existingData, error: existingErr } = await supabase
+      .from("product_fields")
+      .select("name, key, sortOrder");
+    throwIfSupabaseError(existingErr);
+    existingFields = (existingData ?? []) as {
+      name: string;
+      key: string;
+      sortOrder: number;
+    }[];
+  }
 
   if (existingFields.some((f) => f.name.trim().toLowerCase() === name.toLowerCase())) {
     throw new AppError(`Trường "${name}" đã tồn tại.`, 409);
@@ -118,7 +124,7 @@ export async function createProductField(
   const { data: created, error: createErr } = await supabase
     .from("product_fields")
     .insert({
-      id: crypto.randomUUID(),
+      id: generateId(),
       name,
       key: uniqueKey,
       type: input.type,
@@ -145,19 +151,46 @@ export interface UpdateProductFieldInput {
 
 export async function updateProductField(
   id: string,
-  input: UpdateProductFieldInput
+  input: UpdateProductFieldInput,
+  knownFields?: ProductFieldDTO[]
 ): Promise<ProductFieldDTO> {
-  const { data: currentData, error: findErr } = await supabase
-    .from("product_fields")
-    .select("*")
-    .eq("id", id)
-    .maybeSingle();
+  let current: {
+    id: string;
+    name: string;
+    type: string;
+    options: string[];
+    required: boolean;
+    sortOrder: number;
+  } | null = null;
 
-  throwIfSupabaseError(findErr);
-  if (!currentData) {
-    throw new AppError("Không tìm thấy trường sản phẩm.", 404);
+  if (knownFields) {
+    const found = knownFields.find((f) => f.id === id);
+    if (found) {
+      current = found;
+    }
   }
-  const current = currentData as ProductFieldRow;
+
+  if (!current) {
+    const { data: currentData, error: findErr } = await supabase
+      .from("product_fields")
+      .select("*")
+      .eq("id", id)
+      .maybeSingle();
+
+    throwIfSupabaseError(findErr);
+    if (!currentData) {
+      throw new AppError("Không tìm thấy trường sản phẩm.", 404);
+    }
+    const row = currentData as ProductFieldRow;
+    current = {
+      id: row.id,
+      name: row.name,
+      type: row.type,
+      options: parseJsonSafe<string[]>(row.options, []),
+      required: row.required,
+      sortOrder: row.sortOrder,
+    };
+  }
 
   const nextName = input.name !== undefined ? input.name.trim() : current.name;
   if (!nextName) {
@@ -165,25 +198,34 @@ export async function updateProductField(
   }
 
   if (nextName.toLowerCase() !== current.name.trim().toLowerCase()) {
-    const { data: others, error: othersErr } = await supabase
-      .from("product_fields")
-      .select("name")
-      .neq("id", id);
-    throwIfSupabaseError(othersErr);
-    if (
-      ((others ?? []) as { name: string }[]).some(
-        (f) => f.name.trim().toLowerCase() === nextName.toLowerCase()
-      )
-    ) {
-      throw new AppError(`Trường "${nextName}" đã tồn tại.`, 409);
+    if (knownFields) {
+      if (
+        knownFields.some(
+          (f) => f.id !== id && f.name.trim().toLowerCase() === nextName.toLowerCase()
+        )
+      ) {
+        throw new AppError(`Trường "${nextName}" đã tồn tại.`, 409);
+      }
+    } else {
+      const { data: others, error: othersErr } = await supabase
+        .from("product_fields")
+        .select("name")
+        .neq("id", id);
+      throwIfSupabaseError(othersErr);
+      if (
+        ((others ?? []) as { name: string }[]).some(
+          (f) => f.name.trim().toLowerCase() === nextName.toLowerCase()
+        )
+      ) {
+        throw new AppError(`Trường "${nextName}" đã tồn tại.`, 409);
+      }
     }
   }
 
   const nextType = (input.type ?? current.type) as ProductFieldType;
-  const currentOptions = parseJsonSafe<string[]>(current.options, []);
   const nextOptions = normalizeOptions(
     nextType,
-    input.options !== undefined ? input.options : currentOptions
+    input.options !== undefined ? input.options : current.options
   );
 
   const { data: updated, error: updateErr } = await supabase
@@ -198,9 +240,12 @@ export async function updateProductField(
     })
     .eq("id", id)
     .select("*")
-    .single();
+    .maybeSingle();
 
   throwIfSupabaseError(updateErr, "Không thể cập nhật trường sản phẩm.");
+  if (!updated) {
+    throw new AppError("Không tìm thấy trường sản phẩm.", 404);
+  }
   return mapProductField(updated as ProductFieldRow);
 }
 
@@ -227,25 +272,20 @@ export async function reorderProductFields(orderedIds: string[]): Promise<Produc
 }
 
 export async function deleteProductField(id: string): Promise<{ deletedId: string }> {
-  const { data: fieldData, error: findErr } = await supabase
-    .from("product_fields")
-    .select("id, key")
-    .eq("id", id)
-    .maybeSingle();
-
-  throwIfSupabaseError(findErr);
-  if (!fieldData) {
-    throw new AppError("Không tìm thấy trường sản phẩm để xóa.", 404);
-  }
-  const field = fieldData as { id: string; key: string };
-
-  const { error: delErr } = await supabase
+  const { data: deletedField, error: delErr } = await supabase
     .from("product_fields")
     .delete()
-    .eq("id", id);
-  throwIfSupabaseError(delErr, "Không thể xóa trường sản phẩm.");
+    .eq("id", id)
+    .select("id, key")
+    .maybeSingle();
 
-  // Strip deleted field key from all products' customData
+  throwIfSupabaseError(delErr, "Không thể xóa trường sản phẩm.");
+  if (!deletedField) {
+    throw new AppError("Không tìm thấy trường sản phẩm để xóa.", 404);
+  }
+  const field = deletedField as { id: string; key: string };
+
+  // Strip deleted field key from products' customData
   const { data: productsData, error: prodErr } = await supabase
     .from("products")
     .select("id, customData");

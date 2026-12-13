@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Package,
   Pencil,
@@ -15,7 +15,20 @@ import { FieldManagerModal } from "@/components/products/FieldManagerModal";
 import { ProductFormModal } from "@/components/products/ProductFormModal";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { ToastBanner, ToastMessage } from "@/components/ui/Toast";
+import {
+  getCachedFields,
+  getCachedProducts,
+  setCachedFields,
+  setCachedProducts,
+} from "@/lib/client-cache";
+import { getErrorMessage } from "@/lib/errors";
 import { formatCurrencyVND, formatDateVN, formatNumberVN } from "@/lib/format";
+import { listProductFields } from "@/lib/repositories/productFields";
+import {
+  deleteProduct,
+  filterProductsLocally,
+  listProducts,
+} from "@/lib/repositories/products";
 import { ProductDTO, ProductFieldDTO } from "@/types";
 
 function renderCustomCell(field: ProductFieldDTO, value: string | number | null | undefined) {
@@ -48,7 +61,7 @@ export function ProductsClient() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Search & filters
+  // Instant 0ms local search & filters
   const [searchQuery, setSearchQuery] = useState("");
   const [selectFilters, setSelectFilters] = useState<Record<string, string>>({});
 
@@ -60,6 +73,43 @@ export function ProductsClient() {
   const [deleting, setDeleting] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
+  // Stale-While-Revalidate: show cached data in <1ms, sync directly with Supabase Singapore in background
+  useEffect(() => {
+    let active = true;
+
+    const cachedP = getCachedProducts();
+    const cachedF = getCachedFields();
+    if (cachedP !== null || cachedF !== null) {
+      Promise.resolve().then(() => {
+        if (!active) return;
+        if (cachedP !== null) setProducts(cachedP);
+        if (cachedF !== null) setFields(cachedF);
+        setLoading(false);
+      });
+    }
+
+    Promise.all([listProducts(), listProductFields()])
+      .then(([freshProducts, freshFields]) => {
+        if (!active) return;
+        setProducts(freshProducts);
+        setFields(freshFields);
+        setCachedProducts(freshProducts);
+        setCachedFields(freshFields);
+        setError(null);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setError(getErrorMessage(err, "Không thể tải danh sách sản phẩm."));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const selectFields = useMemo(
     () => fields.filter((f) => f.type === "select" && f.options.length > 0),
     [fields]
@@ -70,58 +120,24 @@ export function ProductsClient() {
     return Object.values(selectFilters).some((v) => v.trim() !== "");
   }, [searchQuery, selectFilters]);
 
-  const fetchProducts = useCallback(
-    async (signal?: AbortSignal) => {
-      try {
-        const params = new URLSearchParams();
-        if (searchQuery.trim()) {
-          params.set("q", searchQuery.trim());
-        }
-        for (const [key, val] of Object.entries(selectFilters)) {
-          if (val.trim()) {
-            params.set(`cf_${key}`, val.trim());
-          }
-        }
-
-        const qs = params.toString();
-        const res = await fetch(`/api/products${qs ? `?${qs}` : ""}`, {
-          cache: "no-store",
-          signal,
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          setError(data.error || "Không thể tải danh sách sản phẩm.");
-          return;
-        }
-        setProducts(data.products ?? []);
-        setFields(data.fields ?? []);
-        setError(null);
-      } catch (err) {
-        if ((err as Error).name !== "AbortError") {
-          setError("Không thể kết nối máy chủ.");
-        }
-      } finally {
-        setLoading(false);
-      }
-    },
-    [searchQuery, selectFilters]
+  const filteredProducts = useMemo(
+    () =>
+      filterProductsLocally(products, {
+        q: searchQuery,
+        fieldFilters: selectFilters,
+      }),
+    [products, searchQuery, selectFilters]
   );
 
-  useEffect(() => {
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      void fetchProducts(controller.signal);
-    }, 150);
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [fetchProducts]);
-
-  function handleFieldsChanged(nextFields: ProductFieldDTO[], message: string) {
+  function handleFieldsChanged(
+    nextFields: ProductFieldDTO[],
+    message: string,
+    deletedFieldKey?: string
+  ) {
     setFields(nextFields);
+    setCachedFields(nextFields);
     setToast({ type: "success", text: message });
-    // Prune filters for deleted fields
+
     const validKeys = new Set(nextFields.map((f) => f.key));
     setSelectFilters((prev) => {
       const cleaned: Record<string, string> = {};
@@ -130,34 +146,53 @@ export function ProductsClient() {
       }
       return cleaned;
     });
-    void fetchProducts();
+
+    if (deletedFieldKey) {
+      setProducts((prev) => {
+        const nextProducts = prev.map((p) => {
+          if (!(deletedFieldKey in p.customData)) return p;
+          const nextCustom = { ...p.customData };
+          delete nextCustom[deletedFieldKey];
+          return { ...p, customData: nextCustom };
+        });
+        setCachedProducts(nextProducts);
+        return nextProducts;
+      });
+    }
   }
 
-  function handleProductSaved(_saved: ProductDTO, isEdit: boolean) {
+  function handleProductSaved(saved: ProductDTO, isEdit: boolean) {
+    setProducts((prev) => {
+      const next = isEdit
+        ? prev.map((item) => (item.id === saved.id ? saved : item))
+        : [saved, ...prev];
+      setCachedProducts(next);
+      return next;
+    });
     setToast({
       type: "success",
       text: isEdit ? "Đã cập nhật sản phẩm." : "Đã thêm sản phẩm mới.",
     });
-    void fetchProducts();
   }
 
   async function confirmDeleteProduct() {
     if (!deletingProduct) return;
+    const target = deletingProduct;
     setDeleting(true);
     try {
-      const res = await fetch(`/api/products/${deletingProduct.id}`, {
-        method: "DELETE",
+      await deleteProduct(target.id);
+      setProducts((prev) => {
+        const next = prev.filter((item) => item.id !== target.id);
+        setCachedProducts(next);
+        return next;
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setToast({ type: "error", text: data.error || "Không thể xóa sản phẩm." });
-        return;
-      }
-      setToast({ type: "success", text: `Đã xóa "${deletingProduct.name}".` });
+      setToast({ type: "success", text: `Đã xóa "${target.name}".` });
       setDeletingProduct(null);
-      void fetchProducts();
-    } catch {
-      setToast({ type: "error", text: "Lỗi kết nối máy chủ." });
+    } catch (err) {
+      setToast({
+        type: "error",
+        text: getErrorMessage(err, "Không thể xóa sản phẩm."),
+      });
     } finally {
       setDeleting(false);
     }
@@ -178,7 +213,7 @@ export function ProductsClient() {
               Quản lý Sản phẩm
             </h1>
             <span className="rounded-full bg-slate-200/80 px-2.5 py-0.5 text-xs font-semibold text-slate-700">
-              {products.length} sản phẩm
+              {filteredProducts.length} sản phẩm
             </span>
           </div>
           <p className="mt-1 text-sm text-slate-500">
@@ -235,7 +270,7 @@ export function ProductsClient() {
         </div>
       ) : null}
 
-      {/* Search & Filters */}
+      {/* Search & Filters (0ms local filtering) */}
       <div className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs sm:flex-row sm:flex-wrap sm:items-center">
         <div className="relative flex-1 min-w-[240px]">
           <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
@@ -291,10 +326,16 @@ export function ProductsClient() {
       {/* Table */}
       <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs">
         {loading ? (
-          <div className="p-10 text-center text-sm text-slate-500">
-            Đang tải danh sách sản phẩm...
+          <div className="divide-y divide-slate-100 p-4">
+            {[0, 1, 2].map((i) => (
+              <div key={i} className="flex items-center gap-4 py-3.5 animate-pulse">
+                <div className="h-4 w-44 rounded bg-slate-200" />
+                <div className="h-4 w-24 rounded bg-slate-100" />
+                <div className="ml-auto h-4 w-20 rounded bg-slate-100" />
+              </div>
+            ))}
           </div>
-        ) : products.length === 0 ? (
+        ) : filteredProducts.length === 0 ? (
           <div className="flex flex-col items-center justify-center px-6 py-14 text-center">
             <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-400">
               <Package className="h-6 w-6" />
@@ -353,7 +394,7 @@ export function ProductsClient() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 bg-white">
-                {products.map((product) => (
+                {filteredProducts.map((product) => (
                   <tr
                     key={product.id}
                     className="hover:bg-slate-50/80 transition-colors"

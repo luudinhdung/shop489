@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ChevronDown,
   ChevronUp,
@@ -18,7 +18,21 @@ import { CustomerFormModal } from "@/components/customers/CustomerFormModal";
 import { QuickPurchaseModal } from "@/components/customers/QuickPurchaseModal";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { ToastBanner, ToastMessage } from "@/components/ui/Toast";
+import {
+  getCachedCustomers,
+  getCachedProducts,
+  setCachedCustomers,
+  setCachedProducts,
+} from "@/lib/client-cache";
+import { getErrorMessage } from "@/lib/errors";
 import { formatCurrencyVND, formatDateVN } from "@/lib/format";
+import {
+  deleteCustomer,
+  deleteCustomerPurchase,
+  filterCustomersLocally,
+  listCustomers,
+} from "@/lib/repositories/customers";
+import { listProducts } from "@/lib/repositories/products";
 import { CustomerDTO, ProductDTO } from "@/types";
 
 export function CustomersClient() {
@@ -27,7 +41,7 @@ export function CustomersClient() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Search & filter
+  // Instant 0ms local search & filter
   const [searchQuery, setSearchQuery] = useState("");
   const [productFilter, setProductFilter] = useState("");
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
@@ -38,14 +52,60 @@ export function CustomersClient() {
   const [quickPurchaseTarget, setQuickPurchaseTarget] = useState<CustomerDTO | null>(null);
   const [deletingCustomer, setDeletingCustomer] = useState<CustomerDTO | null>(null);
   const [deletingPurchase, setDeletingPurchase] = useState<{
-    customerId: string;
+    customer: CustomerDTO;
     purchaseId: string;
     productName: string;
   } | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
+  // Stale-While-Revalidate: show cached data in <1ms, sync directly with Supabase Singapore in background
+  useEffect(() => {
+    let active = true;
+
+    const cachedC = getCachedCustomers();
+    const cachedP = getCachedProducts();
+    if (cachedC !== null || cachedP !== null) {
+      Promise.resolve().then(() => {
+        if (!active) return;
+        if (cachedC !== null) setCustomers(cachedC);
+        if (cachedP !== null) setProducts(cachedP);
+        setLoading(false);
+      });
+    }
+
+    Promise.all([listCustomers(), listProducts()])
+      .then(([freshCustomers, freshProducts]) => {
+        if (!active) return;
+        setCustomers(freshCustomers);
+        setProducts(freshProducts);
+        setCachedCustomers(freshCustomers);
+        setCachedProducts(freshProducts);
+        setError(null);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setError(getErrorMessage(err, "Không thể tải danh sách khách hàng."));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const hasActiveFilter = Boolean(searchQuery.trim() || productFilter.trim());
+
+  const filteredCustomers = useMemo(
+    () =>
+      filterCustomersLocally(customers, {
+        q: searchQuery,
+        productFilter,
+      }),
+    [customers, searchQuery, productFilter]
+  );
 
   // Build filter dropdown options combining catalog products + any historical purchased product names
   const productFilterOptions = useMemo(() => {
@@ -73,100 +133,54 @@ export function CustomersClient() {
     return items;
   }, [products, customers]);
 
-  const fetchCustomers = useCallback(
-    async (signal?: AbortSignal) => {
-      try {
-        const params = new URLSearchParams();
-        if (searchQuery.trim()) params.set("q", searchQuery.trim());
-        if (productFilter.trim()) params.set("product", productFilter.trim());
-
-        const qs = params.toString();
-        const res = await fetch(`/api/customers${qs ? `?${qs}` : ""}`, {
-          cache: "no-store",
-          signal,
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          setError(data.error || "Không thể tải danh sách khách hàng.");
-          return;
-        }
-        setCustomers(data.customers ?? []);
-        setError(null);
-      } catch (err) {
-        if ((err as Error).name !== "AbortError") {
-          setError("Không thể kết nối máy chủ.");
-        }
-      } finally {
-        setLoading(false);
-      }
-    },
-    [searchQuery, productFilter]
-  );
-
-  // Runs on mount and whenever Next.js 16 <Activity> re-activates this route
-  useEffect(() => {
-    const controller = new AbortController();
-    fetch("/api/products", { cache: "no-store", signal: controller.signal })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (data?.products) {
-          setProducts(data.products);
-        }
-      })
-      .catch(() => {
-        // ignore abort / network error
-      });
-    return () => controller.abort();
-  }, []);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      void fetchCustomers(controller.signal);
-    }, 150);
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [fetchCustomers]);
-
   function toggleExpand(id: string) {
     setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
   }
 
-  function handleCustomerSaved(_saved: CustomerDTO, isEdit: boolean) {
+  function handleCustomerSaved(saved: CustomerDTO, isEdit: boolean) {
+    setCustomers((prev) => {
+      const next = isEdit
+        ? prev.map((c) => (c.id === saved.id ? saved : c))
+        : [saved, ...prev];
+      setCachedCustomers(next);
+      return next;
+    });
     setToast({
       type: "success",
       text: isEdit ? "Đã cập nhật thông tin khách hàng." : "Đã thêm khách hàng mới.",
     });
-    void fetchCustomers();
   }
 
   function handleQuickPurchaseAdded(updated: CustomerDTO) {
+    setCustomers((prev) => {
+      const next = prev.map((c) => (c.id === updated.id ? updated : c));
+      setCachedCustomers(next);
+      return next;
+    });
     setToast({
       type: "success",
       text: `Đã ghi nhận lượt mua mới cho "${updated.name}".`,
     });
-    void fetchCustomers();
   }
 
   async function confirmDeleteCustomer() {
     if (!deletingCustomer) return;
+    const target = deletingCustomer;
     setDeleting(true);
     try {
-      const res = await fetch(`/api/customers/${deletingCustomer.id}`, {
-        method: "DELETE",
+      await deleteCustomer(target.id);
+      setCustomers((prev) => {
+        const next = prev.filter((c) => c.id !== target.id);
+        setCachedCustomers(next);
+        return next;
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setToast({ type: "error", text: data.error || "Không thể xóa khách hàng." });
-        return;
-      }
-      setToast({ type: "success", text: `Đã xóa khách hàng "${deletingCustomer.name}".` });
+      setToast({ type: "success", text: `Đã xóa khách hàng "${target.name}".` });
       setDeletingCustomer(null);
-      void fetchCustomers();
-    } catch {
-      setToast({ type: "error", text: "Lỗi kết nối máy chủ." });
+    } catch (err) {
+      setToast({
+        type: "error",
+        text: getErrorMessage(err, "Không thể xóa khách hàng."),
+      });
     } finally {
       setDeleting(false);
     }
@@ -174,25 +188,29 @@ export function CustomersClient() {
 
   async function confirmDeletePurchase() {
     if (!deletingPurchase) return;
+    const target = deletingPurchase;
     setDeleting(true);
     try {
-      const res = await fetch(
-        `/api/customers/${deletingPurchase.customerId}/purchases/${deletingPurchase.purchaseId}`,
-        { method: "DELETE" }
+      const updated = await deleteCustomerPurchase(
+        target.customer.id,
+        target.purchaseId,
+        target.customer
       );
-      const data = await res.json();
-      if (!res.ok) {
-        setToast({ type: "error", text: data.error || "Không thể xóa lượt mua." });
-        return;
-      }
+      setCustomers((prev) => {
+        const next = prev.map((c) => (c.id === updated.id ? updated : c));
+        setCachedCustomers(next);
+        return next;
+      });
       setToast({
         type: "success",
-        text: `Đã xóa lượt mua "${deletingPurchase.productName}".`,
+        text: `Đã xóa lượt mua "${target.productName}".`,
       });
       setDeletingPurchase(null);
-      void fetchCustomers();
-    } catch {
-      setToast({ type: "error", text: "Lỗi kết nối máy chủ." });
+    } catch (err) {
+      setToast({
+        type: "error",
+        text: getErrorMessage(err, "Không thể xóa lượt mua."),
+      });
     } finally {
       setDeleting(false);
     }
@@ -208,7 +226,7 @@ export function CustomersClient() {
               Quản lý Khách hàng
             </h1>
             <span className="rounded-full bg-slate-200/80 px-2.5 py-0.5 text-xs font-semibold text-slate-700">
-              {customers.length} khách
+              {filteredCustomers.length} khách
             </span>
           </div>
           <p className="mt-1 text-sm text-slate-500">
@@ -229,7 +247,7 @@ export function CustomersClient() {
         </button>
       </div>
 
-      {/* Search & Filter */}
+      {/* Search & Filter (0ms local filtering) */}
       <div className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs sm:flex-row sm:items-center">
         <div className="relative flex-1">
           <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
@@ -280,10 +298,17 @@ export function CustomersClient() {
       {/* Table */}
       <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs">
         {loading ? (
-          <div className="p-10 text-center text-sm text-slate-500">
-            Đang tải danh sách khách hàng...
+          <div className="divide-y divide-slate-100 p-4">
+            {[0, 1, 2].map((i) => (
+              <div key={i} className="flex items-center gap-4 py-4 animate-pulse">
+                <div className="h-4 w-36 rounded bg-slate-200" />
+                <div className="h-4 w-28 rounded bg-slate-100" />
+                <div className="h-4 w-44 rounded bg-slate-100" />
+                <div className="ml-auto h-4 w-24 rounded bg-slate-100" />
+              </div>
+            ))}
           </div>
-        ) : customers.length === 0 ? (
+        ) : filteredCustomers.length === 0 ? (
           <div className="flex flex-col items-center justify-center px-6 py-14 text-center">
             <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-400">
               <Users className="h-6 w-6" />
@@ -326,7 +351,7 @@ export function CustomersClient() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 bg-white">
-                {customers.map((customer) => {
+                {filteredCustomers.map((customer) => {
                   const isExpanded = Boolean(expandedIds[customer.id]);
                   const visiblePurchases = isExpanded
                     ? customer.purchases
@@ -399,7 +424,7 @@ export function CustomersClient() {
                                     type="button"
                                     onClick={() =>
                                       setDeletingPurchase({
-                                        customerId: customer.id,
+                                        customer,
                                         purchaseId: item.id,
                                         productName: item.productName,
                                       })

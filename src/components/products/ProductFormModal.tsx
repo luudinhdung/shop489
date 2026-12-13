@@ -3,7 +3,9 @@
 import { useState } from "react";
 import { SlidersHorizontal } from "lucide-react";
 import { Modal } from "@/components/ui/Modal";
+import { getErrorMessage } from "@/lib/errors";
 import { formatCurrencyVND } from "@/lib/format";
+import { createProduct, updateProduct } from "@/lib/repositories/products";
 import { ProductDTO, ProductFieldDTO } from "@/types";
 
 interface ProductFormModalProps {
@@ -73,28 +75,29 @@ export function ProductFormModal({
 
     setSubmitting(true);
     try {
-      const url = product ? `/api/products/${product.id}` : "/api/products";
-      const method = product ? "PATCH" : "POST";
+      const saved = product
+        ? await updateProduct(
+            product.id,
+            {
+              name: name.trim(),
+              price: numericPrice,
+              customData: payloadCustomData,
+            },
+            fields
+          )
+        : await createProduct(
+            {
+              name: name.trim(),
+              price: numericPrice,
+              customData: payloadCustomData,
+            },
+            fields
+          );
 
-      const res = await fetch(url, {
-        method,
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: name.trim(),
-          price: numericPrice,
-          customData: payloadCustomData,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || "Không thể lưu sản phẩm.");
-        return;
-      }
-
-      onSaved(data.product, Boolean(product));
+      onSaved(saved, Boolean(product));
       onClose();
-    } catch {
-      setError("Lỗi kết nối máy chủ. Vui lòng thử lại.");
+    } catch (err) {
+      setError(getErrorMessage(err, "Không thể lưu sản phẩm."));
     } finally {
       setSubmitting(false);
     }

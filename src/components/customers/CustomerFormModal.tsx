@@ -8,7 +8,9 @@ import {
   createEmptyPurchaseRow,
   validatePurchaseDrafts,
 } from "@/components/customers/PurchaseRowsEditor";
+import { getErrorMessage } from "@/lib/errors";
 import { toDateInputValue } from "@/lib/format";
+import { createCustomer, updateCustomer } from "@/lib/repositories/customers";
 import { CustomerDTO, ProductDTO } from "@/types";
 
 interface CustomerFormModalProps {
@@ -71,29 +73,31 @@ export function CustomerFormModal({
 
     setSubmitting(true);
     try {
-      const url = customer ? `/api/customers/${customer.id}` : "/api/customers";
-      const method = customer ? "PATCH" : "POST";
+      const saved = customer
+        ? await updateCustomer(
+            customer.id,
+            {
+              name: name.trim(),
+              phone: phone.trim(),
+              address: address.trim(),
+              purchases: validation.purchases,
+            },
+            products
+          )
+        : await createCustomer(
+            {
+              name: name.trim(),
+              phone: phone.trim(),
+              address: address.trim(),
+              purchases: validation.purchases,
+            },
+            products
+          );
 
-      const res = await fetch(url, {
-        method,
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: name.trim(),
-          phone: phone.trim(),
-          address: address.trim(),
-          purchases: validation.purchases,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || "Không thể lưu thông tin khách hàng.");
-        return;
-      }
-
-      onSaved(data.customer, Boolean(customer));
+      onSaved(saved, Boolean(customer));
       onClose();
-    } catch {
-      setError("Lỗi kết nối máy chủ. Vui lòng thử lại.");
+    } catch (err) {
+      setError(getErrorMessage(err, "Không thể lưu thông tin khách hàng."));
     } finally {
       setSubmitting(false);
     }

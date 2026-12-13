@@ -8,6 +8,8 @@ import {
   createEmptyPurchaseRow,
   validatePurchaseDrafts,
 } from "@/components/customers/PurchaseRowsEditor";
+import { getErrorMessage } from "@/lib/errors";
+import { addCustomerPurchases } from "@/lib/repositories/customers";
 import { CustomerDTO, ProductDTO } from "@/types";
 
 interface QuickPurchaseModalProps {
@@ -43,21 +45,17 @@ export function QuickPurchaseModal({
 
     setSubmitting(true);
     try {
-      const res = await fetch(`/api/customers/${customer.id}/purchases`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ purchases: validation.purchases }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || "Không thể thêm lượt mua mới.");
-        return;
-      }
+      const updated = await addCustomerPurchases(
+        customer.id,
+        validation.purchases,
+        customer,
+        products
+      );
 
-      onAdded(data.customer);
+      onAdded(updated);
       onClose();
-    } catch {
-      setError("Lỗi kết nối máy chủ. Vui lòng thử lại.");
+    } catch (err) {
+      setError(getErrorMessage(err, "Không thể thêm lượt mua mới."));
     } finally {
       setSubmitting(false);
     }

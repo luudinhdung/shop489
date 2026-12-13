@@ -1,7 +1,7 @@
-import { AppError, throwIfSupabaseError } from "@/lib/api-utils";
-import { normalizeSearchText } from "@/lib/format";
+import { AppError, throwIfSupabaseError } from "@/lib/errors";
+import { generateId, normalizeSearchText } from "@/lib/format";
 import { supabase } from "@/lib/supabase";
-import { CustomerDTO, CustomerPurchaseDTO, PurchaseInput } from "@/types";
+import { CustomerDTO, CustomerPurchaseDTO, ProductDTO, PurchaseInput } from "@/types";
 
 interface CustomerPurchaseRow {
   id: string;
@@ -82,24 +82,36 @@ function parsePurchaseDate(value?: string): string {
   return Number.isNaN(parsed.getTime()) ? new Date().toISOString() : parsed.toISOString();
 }
 
-async function normalizePurchases(customerId: string, purchases: PurchaseInput[]) {
+async function normalizePurchases(
+  customerId: string,
+  purchases: PurchaseInput[],
+  knownProducts?: ProductDTO[]
+): Promise<CustomerPurchaseRow[]> {
   const productIds = Array.from(
     new Set(purchases.map((p) => p.productId).filter((id): id is string => Boolean(id)))
   );
 
   const productsById = new Map<string, { id: string; name: string; price: number }>();
   if (productIds.length > 0) {
-    const { data: rows, error } = await supabase
-      .from("products")
-      .select("id, name, price")
-      .in("id", productIds);
-    throwIfSupabaseError(error);
-    for (const row of (rows ?? []) as { id: string; name: string; price: number | string }[]) {
-      productsById.set(row.id, {
-        id: row.id,
-        name: row.name,
-        price: Number(row.price),
-      });
+    if (knownProducts) {
+      for (const p of knownProducts) {
+        if (productIds.includes(p.id)) {
+          productsById.set(p.id, { id: p.id, name: p.name, price: p.price });
+        }
+      }
+    } else {
+      const { data: rows, error } = await supabase
+        .from("products")
+        .select("id, name, price")
+        .in("id", productIds);
+      throwIfSupabaseError(error);
+      for (const row of (rows ?? []) as { id: string; name: string; price: number | string }[]) {
+        productsById.set(row.id, {
+          id: row.id,
+          name: row.name,
+          price: Number(row.price),
+        });
+      }
     }
   }
 
@@ -121,7 +133,7 @@ async function normalizePurchases(customerId: string, purchases: PurchaseInput[]
     const quantity = Math.max(1, Math.floor(Number(item.quantity) || 1));
 
     return {
-      id: crypto.randomUUID(),
+      id: generateId(),
       customerId,
       productId: linkedProduct ? linkedProduct.id : null,
       productName,
@@ -139,19 +151,16 @@ export interface ListCustomersFilter {
   productFilter?: string;
 }
 
-export async function listCustomers(filter?: ListCustomersFilter): Promise<CustomerDTO[]> {
-  const { data, error } = await supabase
-    .from("customers")
-    .select("*, purchases:customer_purchases(*)")
-    .order("createdAt", { ascending: false });
-
-  throwIfSupabaseError(error, "Không thể tải danh sách khách hàng.");
-  let customers = ((data ?? []) as CustomerRow[]).map(mapCustomer);
+export function filterCustomersLocally(
+  customers: CustomerDTO[],
+  filter?: ListCustomersFilter
+): CustomerDTO[] {
+  let result = customers;
 
   if (filter?.productFilter && filter.productFilter.trim()) {
     const targetRaw = filter.productFilter.trim();
     const targetNorm = normalizeSearchText(targetRaw);
-    customers = customers.filter((customer) =>
+    result = result.filter((customer) =>
       customer.purchases.some(
         (p) =>
           p.productId === targetRaw || normalizeSearchText(p.productName) === targetNorm
@@ -161,7 +170,7 @@ export async function listCustomers(filter?: ListCustomersFilter): Promise<Custo
 
   if (filter?.q && filter.q.trim()) {
     const keyword = normalizeSearchText(filter.q);
-    customers = customers.filter((customer) => {
+    result = result.filter((customer) => {
       if (
         normalizeSearchText(customer.name).includes(keyword) ||
         normalizeSearchText(customer.phone).includes(keyword) ||
@@ -175,7 +184,18 @@ export async function listCustomers(filter?: ListCustomersFilter): Promise<Custo
     });
   }
 
-  return customers;
+  return result;
+}
+
+export async function listCustomers(filter?: ListCustomersFilter): Promise<CustomerDTO[]> {
+  const { data, error } = await supabase
+    .from("customers")
+    .select("*, purchases:customer_purchases(*)")
+    .order("createdAt", { ascending: false });
+
+  throwIfSupabaseError(error, "Không thể tải danh sách khách hàng.");
+  const customers = ((data ?? []) as CustomerRow[]).map(mapCustomer);
+  return filterCustomersLocally(customers, filter);
 }
 
 export async function getCustomerById(id: string): Promise<CustomerDTO | null> {
@@ -196,7 +216,10 @@ export interface SaveCustomerInput {
   purchases?: PurchaseInput[];
 }
 
-export async function createCustomer(input: SaveCustomerInput): Promise<CustomerDTO> {
+export async function createCustomer(
+  input: SaveCustomerInput,
+  knownProducts?: ProductDTO[]
+): Promise<CustomerDTO> {
   const name = input.name.trim();
   const phone = input.phone.trim();
   const address = (input.address ?? "").trim();
@@ -208,8 +231,12 @@ export async function createCustomer(input: SaveCustomerInput): Promise<Customer
     throw new AppError("Vui lòng nhập số điện thoại khách hàng.", 400);
   }
 
-  const customerId = crypto.randomUUID();
-  const normalizedPurchases = await normalizePurchases(customerId, input.purchases ?? []);
+  const customerId = generateId();
+  const normalizedPurchases = await normalizePurchases(
+    customerId,
+    input.purchases ?? [],
+    knownProducts
+  );
   const now = new Date().toISOString();
 
   const { error: createErr } = await supabase.from("customers").insert({
@@ -232,22 +259,22 @@ export async function createCustomer(input: SaveCustomerInput): Promise<Customer
     }
   }
 
-  const created = await getCustomerById(customerId);
-  if (!created) {
-    throw new AppError("Không thể đọc lại thông tin khách hàng vừa tạo.", 500);
-  }
-  return created;
+  return mapCustomer({
+    id: customerId,
+    name,
+    phone,
+    address,
+    createdAt: now,
+    updatedAt: now,
+    purchases: normalizedPurchases,
+  });
 }
 
 export async function updateCustomer(
   id: string,
-  input: SaveCustomerInput
+  input: SaveCustomerInput,
+  knownProducts?: ProductDTO[]
 ): Promise<CustomerDTO> {
-  const existing = await getCustomerById(id);
-  if (!existing) {
-    throw new AppError("Không tìm thấy khách hàng.", 404);
-  }
-
   const name = input.name.trim();
   const phone = input.phone.trim();
   const address = (input.address ?? "").trim();
@@ -261,19 +288,26 @@ export async function updateCustomer(
 
   const normalizedPurchases =
     input.purchases !== undefined
-      ? await normalizePurchases(id, input.purchases)
+      ? await normalizePurchases(id, input.purchases, knownProducts)
       : undefined;
 
-  const { error: updErr } = await supabase
+  const now = new Date().toISOString();
+  const { data: updatedCustomer, error: updErr } = await supabase
     .from("customers")
     .update({
       name,
       phone,
       address,
-      updatedAt: new Date().toISOString(),
+      updatedAt: now,
     })
-    .eq("id", id);
+    .eq("id", id)
+    .select("*")
+    .maybeSingle();
+
   throwIfSupabaseError(updErr, "Không thể cập nhật thông tin khách hàng.");
+  if (!updatedCustomer) {
+    throw new AppError("Không tìm thấy khách hàng.", 404);
+  }
 
   if (normalizedPurchases !== undefined) {
     const { error: delErr } = await supabase
@@ -288,6 +322,12 @@ export async function updateCustomer(
         .insert(normalizedPurchases);
       throwIfSupabaseError(insErr, "Không thể lưu lại danh sách sản phẩm mua.");
     }
+
+    const row = updatedCustomer as CustomerRow;
+    return mapCustomer({
+      ...row,
+      purchases: normalizedPurchases,
+    });
   }
 
   const updated = await getCustomerById(id);
@@ -299,50 +339,102 @@ export async function updateCustomer(
 
 export async function addCustomerPurchases(
   customerId: string,
-  purchases: PurchaseInput[]
+  purchases: PurchaseInput[],
+  knownCustomer?: CustomerDTO,
+  knownProducts?: ProductDTO[]
 ): Promise<CustomerDTO> {
-  const existing = await getCustomerById(customerId);
-  if (!existing) {
-    throw new AppError("Không tìm thấy khách hàng.", 404);
-  }
   if (purchases.length === 0) {
     throw new AppError("Vui lòng chọn ít nhất 1 sản phẩm.", 400);
   }
 
-  const normalizedPurchases = await normalizePurchases(customerId, purchases);
+  const normalizedPurchases = await normalizePurchases(
+    customerId,
+    purchases,
+    knownProducts
+  );
+
+  if (!knownCustomer) {
+    const existing = await getCustomerById(customerId);
+    if (!existing) {
+      throw new AppError("Không tìm thấy khách hàng.", 404);
+    }
+    const { error } = await supabase
+      .from("customer_purchases")
+      .insert(normalizedPurchases);
+    throwIfSupabaseError(error, "Không thể thêm lượt mua mới.");
+
+    return mapCustomer({
+      id: existing.id,
+      name: existing.name,
+      phone: existing.phone,
+      address: existing.address,
+      createdAt: existing.createdAt,
+      updatedAt: existing.updatedAt,
+      purchases: [
+        ...normalizedPurchases,
+        ...existing.purchases.map((p) => ({
+          id: p.id,
+          customerId: p.customerId,
+          productId: p.productId,
+          productName: p.productName,
+          unitPrice: p.unitPrice,
+          quantity: p.quantity,
+          purchasedAt: p.purchasedAt,
+          note: p.note,
+          createdAt: p.createdAt,
+        })),
+      ],
+    });
+  }
+
   const { error } = await supabase
     .from("customer_purchases")
     .insert(normalizedPurchases);
   throwIfSupabaseError(error, "Không thể thêm lượt mua mới.");
 
-  const updated = await getCustomerById(customerId);
-  if (!updated) {
-    throw new AppError("Không tìm thấy khách hàng.", 404);
-  }
-  return updated;
+  const addedDTOs = normalizedPurchases.map(mapPurchase);
+  const merged = [...addedDTOs, ...knownCustomer.purchases].sort((a, b) => {
+    const diffPurchased =
+      new Date(b.purchasedAt).getTime() - new Date(a.purchasedAt).getTime();
+    if (diffPurchased !== 0) return diffPurchased;
+    return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+  });
+
+  return {
+    ...knownCustomer,
+    purchases: merged,
+    totalSpent: merged.reduce((sum, item) => sum + item.lineTotal, 0),
+    totalItems: merged.reduce((sum, item) => sum + item.quantity, 0),
+  };
 }
 
 export async function deleteCustomerPurchase(
   customerId: string,
-  purchaseId: string
+  purchaseId: string,
+  knownCustomer?: CustomerDTO
 ): Promise<CustomerDTO> {
-  const { data: existing, error: findErr } = await supabase
+  const { data: deleted, error: delErr } = await supabase
     .from("customer_purchases")
-    .select("id")
+    .delete()
     .eq("id", purchaseId)
     .eq("customerId", customerId)
+    .select("id")
     .maybeSingle();
 
-  throwIfSupabaseError(findErr);
-  if (!existing) {
+  throwIfSupabaseError(delErr, "Không thể xóa lượt mua.");
+  if (!deleted) {
     throw new AppError("Không tìm thấy lượt mua cần xóa.", 404);
   }
 
-  const { error: delErr } = await supabase
-    .from("customer_purchases")
-    .delete()
-    .eq("id", purchaseId);
-  throwIfSupabaseError(delErr, "Không thể xóa lượt mua.");
+  if (knownCustomer) {
+    const remaining = knownCustomer.purchases.filter((p) => p.id !== purchaseId);
+    return {
+      ...knownCustomer,
+      purchases: remaining,
+      totalSpent: remaining.reduce((sum, item) => sum + item.lineTotal, 0),
+      totalItems: remaining.reduce((sum, item) => sum + item.quantity, 0),
+    };
+  }
 
   const updated = await getCustomerById(customerId);
   if (!updated) {
@@ -352,12 +444,16 @@ export async function deleteCustomerPurchase(
 }
 
 export async function deleteCustomer(id: string): Promise<{ deletedId: string }> {
-  const existing = await getCustomerById(id);
-  if (!existing) {
+  const { data: deleted, error } = await supabase
+    .from("customers")
+    .delete()
+    .eq("id", id)
+    .select("id")
+    .maybeSingle();
+
+  throwIfSupabaseError(error, "Không thể xóa khách hàng.");
+  if (!deleted) {
     throw new AppError("Không tìm thấy khách hàng để xóa.", 404);
   }
-
-  const { error } = await supabase.from("customers").delete().eq("id", id);
-  throwIfSupabaseError(error, "Không thể xóa khách hàng.");
   return { deletedId: id };
 }

@@ -1,5 +1,5 @@
-import { AppError, throwIfSupabaseError } from "@/lib/api-utils";
-import { normalizeSearchText, parseJsonSafe } from "@/lib/format";
+import { AppError, throwIfSupabaseError } from "@/lib/errors";
+import { generateId, normalizeSearchText, parseJsonSafe } from "@/lib/format";
 import { listProductFields } from "@/lib/repositories/productFields";
 import { supabase } from "@/lib/supabase";
 import { CustomDataMap, ProductDTO, ProductFieldDTO } from "@/types";
@@ -72,28 +72,25 @@ export interface ListProductsFilter {
   maxPrice?: number;
 }
 
-export async function listProducts(filter?: ListProductsFilter): Promise<ProductDTO[]> {
-  const { data, error } = await supabase
-    .from("products")
-    .select("*")
-    .order("createdAt", { ascending: false });
-
-  throwIfSupabaseError(error, "Không thể tải danh sách sản phẩm.");
-  let products = ((data ?? []) as ProductRow[]).map(mapProduct);
+export function filterProductsLocally(
+  products: ProductDTO[],
+  filter?: ListProductsFilter
+): ProductDTO[] {
+  let result = products;
 
   if (filter?.minPrice !== undefined && Number.isFinite(filter.minPrice)) {
-    products = products.filter((p) => p.price >= filter.minPrice!);
+    result = result.filter((p) => p.price >= filter.minPrice!);
   }
 
   if (filter?.maxPrice !== undefined && Number.isFinite(filter.maxPrice)) {
-    products = products.filter((p) => p.price <= filter.maxPrice!);
+    result = result.filter((p) => p.price <= filter.maxPrice!);
   }
 
   if (filter?.fieldFilters) {
     for (const [key, expectedValue] of Object.entries(filter.fieldFilters)) {
       const target = expectedValue.trim();
       if (!target) continue;
-      products = products.filter((p) => {
+      result = result.filter((p) => {
         const val = p.customData[key];
         return val !== null && val !== undefined && String(val).trim() === target;
       });
@@ -102,7 +99,7 @@ export async function listProducts(filter?: ListProductsFilter): Promise<Product
 
   if (filter?.q && filter.q.trim()) {
     const keyword = normalizeSearchText(filter.q);
-    products = products.filter((product) => {
+    result = result.filter((product) => {
       if (normalizeSearchText(product.name).includes(keyword)) {
         return true;
       }
@@ -122,7 +119,18 @@ export async function listProducts(filter?: ListProductsFilter): Promise<Product
     });
   }
 
-  return products;
+  return result;
+}
+
+export async function listProducts(filter?: ListProductsFilter): Promise<ProductDTO[]> {
+  const { data, error } = await supabase
+    .from("products")
+    .select("*")
+    .order("createdAt", { ascending: false });
+
+  throwIfSupabaseError(error, "Không thể tải danh sách sản phẩm.");
+  const products = ((data ?? []) as ProductRow[]).map(mapProduct);
+  return filterProductsLocally(products, filter);
 }
 
 export async function getProductById(id: string): Promise<ProductDTO | null> {
@@ -142,7 +150,10 @@ export interface SaveProductInput {
   customData?: Record<string, unknown>;
 }
 
-export async function createProduct(input: SaveProductInput): Promise<ProductDTO> {
+export async function createProduct(
+  input: SaveProductInput,
+  knownFields?: ProductFieldDTO[]
+): Promise<ProductDTO> {
   const name = input.name.trim();
   if (!name) {
     throw new AppError("Vui lòng nhập tên sản phẩm.", 400);
@@ -151,14 +162,14 @@ export async function createProduct(input: SaveProductInput): Promise<ProductDTO
     throw new AppError("Giá bán phải là số không âm.", 400);
   }
 
-  const fields = await listProductFields();
+  const fields = knownFields ?? (await listProductFields());
   const normalizedCustom = validateAndNormalizeCustomData(input.customData, fields);
 
   const now = new Date().toISOString();
   const { data: created, error } = await supabase
     .from("products")
     .insert({
-      id: crypto.randomUUID(),
+      id: generateId(),
       name,
       price: input.price,
       customData: JSON.stringify(normalizedCustom),
@@ -174,13 +185,9 @@ export async function createProduct(input: SaveProductInput): Promise<ProductDTO
 
 export async function updateProduct(
   id: string,
-  input: SaveProductInput
+  input: SaveProductInput,
+  knownFields?: ProductFieldDTO[]
 ): Promise<ProductDTO> {
-  const existing = await getProductById(id);
-  if (!existing) {
-    throw new AppError("Không tìm thấy sản phẩm.", 404);
-  }
-
   const name = input.name.trim();
   if (!name) {
     throw new AppError("Vui lòng nhập tên sản phẩm.", 400);
@@ -189,7 +196,7 @@ export async function updateProduct(
     throw new AppError("Giá bán phải là số không âm.", 400);
   }
 
-  const fields = await listProductFields();
+  const fields = knownFields ?? (await listProductFields());
   const normalizedCustom = validateAndNormalizeCustomData(input.customData, fields);
 
   const { data: updated, error } = await supabase
@@ -202,19 +209,26 @@ export async function updateProduct(
     })
     .eq("id", id)
     .select("*")
-    .single();
+    .maybeSingle();
 
   throwIfSupabaseError(error, "Không thể cập nhật sản phẩm.");
+  if (!updated) {
+    throw new AppError("Không tìm thấy sản phẩm.", 404);
+  }
   return mapProduct(updated as ProductRow);
 }
 
 export async function deleteProduct(id: string): Promise<{ deletedId: string }> {
-  const existing = await getProductById(id);
-  if (!existing) {
+  const { data: deleted, error } = await supabase
+    .from("products")
+    .delete()
+    .eq("id", id)
+    .select("id")
+    .maybeSingle();
+
+  throwIfSupabaseError(error, "Không thể xóa sản phẩm.");
+  if (!deleted) {
     throw new AppError("Không tìm thấy sản phẩm để xóa.", 404);
   }
-
-  const { error } = await supabase.from("products").delete().eq("id", id);
-  throwIfSupabaseError(error, "Không thể xóa sản phẩm.");
   return { deletedId: id };
 }
