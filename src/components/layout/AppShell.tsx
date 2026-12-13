@@ -37,7 +37,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   Quản Lý Bán Hàng
                 </div>
                 <div className="hidden text-[11px] font-medium text-slate-500 sm:block">
-                  Local · SQLite
+                  Shop489 · Quản trị bán hàng
                 </div>
               </div>
             </Link>

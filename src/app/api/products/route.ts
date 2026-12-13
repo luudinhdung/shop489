@@ -11,8 +11,8 @@ const saveProductSchema = z.object({
 });
 
 export async function GET(request: NextRequest) {
+  await connection();
   try {
-    await connection();
     const params = request.nextUrl.searchParams;
     const q = params.get("q") ?? undefined;
     const minPriceRaw = params.get("minPrice");

@@ -3,8 +3,9 @@ generator client {
 }
 
 datasource db {
-  provider = "sqlite"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
 }
 
 model ProductField {
@@ -15,8 +16,8 @@ model ProductField {
   options   String   @default("[]") // JSON array of option strings when type = "select"
   required  Boolean  @default(false)
   sortOrder Int      @default(0)
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
 
   @@index([sortOrder])
   @@map("product_fields")
@@ -25,10 +26,10 @@ model ProductField {
 model Product {
   id         String             @id @default(cuid())
   name       String
-  price      Float              @default(0)
+  price      Decimal            @default(0) @db.Decimal(15, 2)
   customData String             @default("{}") // JSON object: { [fieldKey]: string | number | null }
-  createdAt  DateTime           @default(now())
-  updatedAt  DateTime           @updatedAt
+  createdAt  DateTime           @default(now()) @db.Timestamptz(3)
+  updatedAt  DateTime           @updatedAt @db.Timestamptz(3)
   purchases  CustomerPurchase[]
 
   @@index([name])
@@ -40,8 +41,8 @@ model Customer {
   name      String
   phone     String
   address   String             @default("")
-  createdAt DateTime           @default(now())
-  updatedAt DateTime           @updatedAt
+  createdAt DateTime           @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime           @updatedAt @db.Timestamptz(3)
   purchases CustomerPurchase[]
 
   @@index([name])
@@ -54,11 +55,11 @@ model CustomerPurchase {
   customerId  String
   productId   String?
   productName String
-  unitPrice   Float    @default(0)
+  unitPrice   Decimal  @default(0) @db.Decimal(15, 2)
   quantity    Int      @default(1)
-  purchasedAt DateTime @default(now())
+  purchasedAt DateTime @default(now()) @db.Timestamptz(3)
   note        String   @default("")
-  createdAt   DateTime @default(now())
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
 
   customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
   product  Product? @relation(fields: [productId], references: [id], onDelete: SetNull)

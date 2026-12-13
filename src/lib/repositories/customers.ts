@@ -12,14 +12,15 @@ type CustomerWithPurchases = PrismaCustomer & {
 };
 
 function mapPurchase(row: PrismaCustomerPurchase): CustomerPurchaseDTO {
+  const unitPrice = Number(row.unitPrice);
   return {
     id: row.id,
     customerId: row.customerId,
     productId: row.productId,
     productName: row.productName,
-    unitPrice: row.unitPrice,
+    unitPrice,
     quantity: row.quantity,
-    lineTotal: row.unitPrice * row.quantity,
+    lineTotal: unitPrice * row.quantity,
     purchasedAt: row.purchasedAt.toISOString(),
     note: row.note,
     createdAt: row.createdAt.toISOString(),
@@ -70,7 +71,11 @@ async function normalizePurchases(purchases: PurchaseInput[]) {
       select: { id: true, name: true, price: true },
     });
     for (const row of rows) {
-      productsById.set(row.id, row);
+      productsById.set(row.id, {
+        id: row.id,
+        name: row.name,
+        price: Number(row.price),
+      });
     }
   }
 

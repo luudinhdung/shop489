@@ -10,7 +10,7 @@ function mapProduct(row: PrismaProduct): ProductDTO {
   return {
     id: row.id,
     name: row.name,
-    price: row.price,
+    price: Number(row.price),
     customData,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),

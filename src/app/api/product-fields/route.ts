@@ -22,8 +22,8 @@ const reorderSchema = z.object({
 });
 
 export async function GET() {
+  await connection();
   try {
-    await connection();
     const fields = await listProductFields();
     return jsonNoStore({ fields });
   } catch (error) {

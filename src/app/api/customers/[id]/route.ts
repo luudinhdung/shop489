@@ -27,8 +27,8 @@ export async function GET(
   _request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  await connection();
   try {
-    await connection();
     const { id } = await context.params;
     const customer = await getCustomerById(id);
     if (!customer) {

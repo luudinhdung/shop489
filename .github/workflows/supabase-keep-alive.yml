@@ -1,0 +1,30 @@
+name: Supabase Keep-Alive
+
+on:
+  schedule:
+    # Chạy 02:00 UTC (09:00 sáng giờ VN) mỗi 3 ngày để Supabase Free không bị tự tạm dừng sau 7 ngày
+    - cron: "0 2 */3 * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    name: Keep Supabase DB Awake
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Ping app health endpoint or Supabase directly
+        env:
+          APP_URL: ${{ vars.APP_URL || secrets.APP_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          if [ -n "$APP_URL" ]; then
+            TARGET="${APP_URL%/}/api/health"
+            echo "Pinging $TARGET ..."
+            RESPONSE=$(curl -fsS --max-time 25 "$TARGET")
+            echo "Response: $RESPONSE"
+          elif [ -n "$DATABASE_URL" ]; then
+            echo "Pinging Supabase PostgreSQL via DATABASE_URL..."
+            psql "$DATABASE_URL" -c "SELECT 1 AS alive, NOW() AS checked_at;"
+          else
+            echo "::notice::Chưa cấu hình APP_URL (Variables) hoặc DATABASE_URL (Secrets) trong GitHub Repo Settings. Hãy thêm 1 trong 2 để bật keep-alive tự động."
+          fi
