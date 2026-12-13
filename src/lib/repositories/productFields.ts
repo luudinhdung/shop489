@@ -1,7 +1,6 @@
-import { ProductField as PrismaProductField } from "@prisma/client";
-import { prisma } from "@/lib/db";
-import { AppError } from "@/lib/api-utils";
+import { AppError, throwIfSupabaseError } from "@/lib/api-utils";
 import { parseJsonSafe, slugifyFieldKey } from "@/lib/format";
+import { supabase } from "@/lib/supabase";
 import {
   CustomDataMap,
   PRODUCT_FIELD_TYPES,
@@ -11,7 +10,19 @@ import {
 
 const RESERVED_KEYS = new Set(["id", "name", "price", "createdat", "updatedat"]);
 
-function mapProductField(row: PrismaProductField): ProductFieldDTO {
+interface ProductFieldRow {
+  id: string;
+  name: string;
+  key: string;
+  type: string;
+  options: string;
+  required: boolean;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+function mapProductField(row: ProductFieldRow): ProductFieldDTO {
   const type = (PRODUCT_FIELD_TYPES as readonly string[]).includes(row.type)
     ? (row.type as ProductFieldType)
     : "text";
@@ -26,10 +37,10 @@ function mapProductField(row: PrismaProductField): ProductFieldDTO {
     key: row.key,
     type,
     options,
-    required: row.required,
-    sortOrder: row.sortOrder,
-    createdAt: row.createdAt.toISOString(),
-    updatedAt: row.updatedAt.toISOString(),
+    required: Boolean(row.required),
+    sortOrder: Number(row.sortOrder) || 0,
+    createdAt: new Date(row.createdAt).toISOString(),
+    updatedAt: new Date(row.updatedAt).toISOString(),
   };
 }
 
@@ -45,10 +56,14 @@ function normalizeOptions(type: ProductFieldType, rawOptions?: string[]): string
 }
 
 export async function listProductFields(): Promise<ProductFieldDTO[]> {
-  const rows = await prisma.productField.findMany({
-    orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }],
-  });
-  return rows.map(mapProductField);
+  const { data, error } = await supabase
+    .from("product_fields")
+    .select("*")
+    .order("sortOrder", { ascending: true })
+    .order("createdAt", { ascending: true });
+
+  throwIfSupabaseError(error, "Không thể tải danh sách trường sản phẩm.");
+  return ((data ?? []) as ProductFieldRow[]).map(mapProductField);
 }
 
 export interface CreateProductFieldInput {
@@ -66,9 +81,15 @@ export async function createProductField(
     throw new AppError("Vui lòng nhập tên trường.", 400);
   }
 
-  const existingFields = await prisma.productField.findMany({
-    select: { name: true, key: true, sortOrder: true },
-  });
+  const { data: existingData, error: existingErr } = await supabase
+    .from("product_fields")
+    .select("name, key, sortOrder");
+  throwIfSupabaseError(existingErr);
+
+  const existingFields = (existingData ?? []) as Pick<
+    ProductFieldRow,
+    "name" | "key" | "sortOrder"
+  >[];
 
   if (existingFields.some((f) => f.name.trim().toLowerCase() === name.toLowerCase())) {
     throw new AppError(`Trường "${name}" đã tồn tại.`, 409);
@@ -93,18 +114,25 @@ export async function createProductField(
     -1
   );
 
-  const created = await prisma.productField.create({
-    data: {
+  const now = new Date().toISOString();
+  const { data: created, error: createErr } = await supabase
+    .from("product_fields")
+    .insert({
+      id: crypto.randomUUID(),
       name,
       key: uniqueKey,
       type: input.type,
       options: JSON.stringify(options),
       required: Boolean(input.required),
       sortOrder: maxSortOrder + 1,
-    },
-  });
+      createdAt: now,
+      updatedAt: now,
+    })
+    .select("*")
+    .single();
 
-  return mapProductField(created);
+  throwIfSupabaseError(createErr, "Không thể tạo trường sản phẩm mới.");
+  return mapProductField(created as ProductFieldRow);
 }
 
 export interface UpdateProductFieldInput {
@@ -119,10 +147,17 @@ export async function updateProductField(
   id: string,
   input: UpdateProductFieldInput
 ): Promise<ProductFieldDTO> {
-  const current = await prisma.productField.findUnique({ where: { id } });
-  if (!current) {
+  const { data: currentData, error: findErr } = await supabase
+    .from("product_fields")
+    .select("*")
+    .eq("id", id)
+    .maybeSingle();
+
+  throwIfSupabaseError(findErr);
+  if (!currentData) {
     throw new AppError("Không tìm thấy trường sản phẩm.", 404);
   }
+  const current = currentData as ProductFieldRow;
 
   const nextName = input.name !== undefined ? input.name.trim() : current.name;
   if (!nextName) {
@@ -130,11 +165,16 @@ export async function updateProductField(
   }
 
   if (nextName.toLowerCase() !== current.name.trim().toLowerCase()) {
-    const others = await prisma.productField.findMany({
-      where: { id: { not: id } },
-      select: { name: true },
-    });
-    if (others.some((f) => f.name.trim().toLowerCase() === nextName.toLowerCase())) {
+    const { data: others, error: othersErr } = await supabase
+      .from("product_fields")
+      .select("name")
+      .neq("id", id);
+    throwIfSupabaseError(othersErr);
+    if (
+      ((others ?? []) as { name: string }[]).some(
+        (f) => f.name.trim().toLowerCase() === nextName.toLowerCase()
+      )
+    ) {
       throw new AppError(`Trường "${nextName}" đã tồn tại.`, 409);
     }
   }
@@ -146,18 +186,22 @@ export async function updateProductField(
     input.options !== undefined ? input.options : currentOptions
   );
 
-  const updated = await prisma.productField.update({
-    where: { id },
-    data: {
+  const { data: updated, error: updateErr } = await supabase
+    .from("product_fields")
+    .update({
       name: nextName,
       type: nextType,
       options: JSON.stringify(nextOptions),
       required: input.required !== undefined ? Boolean(input.required) : current.required,
       sortOrder: input.sortOrder !== undefined ? input.sortOrder : current.sortOrder,
-    },
-  });
+      updatedAt: new Date().toISOString(),
+    })
+    .eq("id", id)
+    .select("*")
+    .single();
 
-  return mapProductField(updated);
+  throwIfSupabaseError(updateErr, "Không thể cập nhật trường sản phẩm.");
+  return mapProductField(updated as ProductFieldRow);
 }
 
 export async function reorderProductFields(orderedIds: string[]): Promise<ProductFieldDTO[]> {
@@ -165,42 +209,64 @@ export async function reorderProductFields(orderedIds: string[]): Promise<Produc
     return listProductFields();
   }
 
-  await prisma.$transaction(
+  const now = new Date().toISOString();
+  const updates = await Promise.all(
     orderedIds.map((id, index) =>
-      prisma.productField.update({
-        where: { id },
-        data: { sortOrder: index },
-      })
+      supabase
+        .from("product_fields")
+        .update({ sortOrder: index, updatedAt: now })
+        .eq("id", id)
     )
   );
+
+  for (const res of updates) {
+    throwIfSupabaseError(res.error, "Không thể sắp xếp lại thứ tự trường.");
+  }
 
   return listProductFields();
 }
 
 export async function deleteProductField(id: string): Promise<{ deletedId: string }> {
-  const field = await prisma.productField.findUnique({ where: { id } });
-  if (!field) {
+  const { data: fieldData, error: findErr } = await supabase
+    .from("product_fields")
+    .select("id, key")
+    .eq("id", id)
+    .maybeSingle();
+
+  throwIfSupabaseError(findErr);
+  if (!fieldData) {
     throw new AppError("Không tìm thấy trường sản phẩm để xóa.", 404);
   }
+  const field = fieldData as { id: string; key: string };
 
-  await prisma.$transaction(async (tx) => {
-    await tx.productField.delete({ where: { id } });
+  const { error: delErr } = await supabase
+    .from("product_fields")
+    .delete()
+    .eq("id", id);
+  throwIfSupabaseError(delErr, "Không thể xóa trường sản phẩm.");
 
-    const products = await tx.product.findMany({
-      select: { id: true, customData: true },
-    });
+  // Strip deleted field key from all products' customData
+  const { data: productsData, error: prodErr } = await supabase
+    .from("products")
+    .select("id, customData");
+  throwIfSupabaseError(prodErr);
 
-    for (const product of products) {
+  const products = (productsData ?? []) as { id: string; customData: string }[];
+  const now = new Date().toISOString();
+
+  await Promise.all(
+    products.map(async (product) => {
       const parsed = parseJsonSafe<CustomDataMap>(product.customData, {});
       if (Object.prototype.hasOwnProperty.call(parsed, field.key)) {
         delete parsed[field.key];
-        await tx.product.update({
-          where: { id: product.id },
-          data: { customData: JSON.stringify(parsed) },
-        });
+        const { error: updErr } = await supabase
+          .from("products")
+          .update({ customData: JSON.stringify(parsed), updatedAt: now })
+          .eq("id", product.id);
+        throwIfSupabaseError(updErr);
       }
-    }
-  });
+    })
+  );
 
   return { deletedId: id };
 }

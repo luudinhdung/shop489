@@ -1,14 +1,19 @@
 import { connection } from "next/server";
-import { prisma } from "@/lib/db";
-import { handleApiError, jsonNoStore } from "@/lib/api-utils";
+import { handleApiError, jsonNoStore, throwIfSupabaseError } from "@/lib/api-utils";
+import { SUPABASE_URL, supabase } from "@/lib/supabase";
 
 export async function GET() {
   await connection();
   try {
-    await prisma.$queryRaw`SELECT 1`;
+    const { error } = await supabase
+      .from("product_fields")
+      .select("id", { count: "exact", head: true });
+    throwIfSupabaseError(error, "Không thể kết nối tới Supabase.");
+
     return jsonNoStore({
       ok: true,
-      database: "connected",
+      database: "supabase",
+      url: SUPABASE_URL,
       timestamp: new Date().toISOString(),
     });
   } catch (error) {

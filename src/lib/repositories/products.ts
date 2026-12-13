@@ -1,19 +1,27 @@
-import { Product as PrismaProduct } from "@prisma/client";
-import { prisma } from "@/lib/db";
-import { AppError } from "@/lib/api-utils";
+import { AppError, throwIfSupabaseError } from "@/lib/api-utils";
 import { normalizeSearchText, parseJsonSafe } from "@/lib/format";
 import { listProductFields } from "@/lib/repositories/productFields";
+import { supabase } from "@/lib/supabase";
 import { CustomDataMap, ProductDTO, ProductFieldDTO } from "@/types";
 
-function mapProduct(row: PrismaProduct): ProductDTO {
+interface ProductRow {
+  id: string;
+  name: string;
+  price: number | string;
+  customData: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+function mapProduct(row: ProductRow): ProductDTO {
   const customData = parseJsonSafe<CustomDataMap>(row.customData, {});
   return {
     id: row.id,
     name: row.name,
     price: Number(row.price),
     customData,
-    createdAt: row.createdAt.toISOString(),
-    updatedAt: row.updatedAt.toISOString(),
+    createdAt: new Date(row.createdAt).toISOString(),
+    updatedAt: new Date(row.updatedAt).toISOString(),
   };
 }
 
@@ -46,11 +54,9 @@ function validateAndNormalizeCustomData(
       }
       result[field.key] = num;
     } else if (field.type === "date") {
-      const str = String(rawValue).trim();
-      result[field.key] = str;
+      result[field.key] = String(rawValue).trim();
     } else if (field.type === "select") {
-      const str = String(rawValue).trim();
-      result[field.key] = str;
+      result[field.key] = String(rawValue).trim();
     } else {
       result[field.key] = String(rawValue).trim();
     }
@@ -67,11 +73,13 @@ export interface ListProductsFilter {
 }
 
 export async function listProducts(filter?: ListProductsFilter): Promise<ProductDTO[]> {
-  const rows = await prisma.product.findMany({
-    orderBy: [{ createdAt: "desc" }],
-  });
+  const { data, error } = await supabase
+    .from("products")
+    .select("*")
+    .order("createdAt", { ascending: false });
 
-  let products = rows.map(mapProduct);
+  throwIfSupabaseError(error, "Không thể tải danh sách sản phẩm.");
+  let products = ((data ?? []) as ProductRow[]).map(mapProduct);
 
   if (filter?.minPrice !== undefined && Number.isFinite(filter.minPrice)) {
     products = products.filter((p) => p.price >= filter.minPrice!);
@@ -118,8 +126,14 @@ export async function listProducts(filter?: ListProductsFilter): Promise<Product
 }
 
 export async function getProductById(id: string): Promise<ProductDTO | null> {
-  const row = await prisma.product.findUnique({ where: { id } });
-  return row ? mapProduct(row) : null;
+  const { data, error } = await supabase
+    .from("products")
+    .select("*")
+    .eq("id", id)
+    .maybeSingle();
+
+  throwIfSupabaseError(error);
+  return data ? mapProduct(data as ProductRow) : null;
 }
 
 export interface SaveProductInput {
@@ -140,22 +154,29 @@ export async function createProduct(input: SaveProductInput): Promise<ProductDTO
   const fields = await listProductFields();
   const normalizedCustom = validateAndNormalizeCustomData(input.customData, fields);
 
-  const created = await prisma.product.create({
-    data: {
+  const now = new Date().toISOString();
+  const { data: created, error } = await supabase
+    .from("products")
+    .insert({
+      id: crypto.randomUUID(),
       name,
       price: input.price,
       customData: JSON.stringify(normalizedCustom),
-    },
-  });
+      createdAt: now,
+      updatedAt: now,
+    })
+    .select("*")
+    .single();
 
-  return mapProduct(created);
+  throwIfSupabaseError(error, "Không thể tạo sản phẩm mới.");
+  return mapProduct(created as ProductRow);
 }
 
 export async function updateProduct(
   id: string,
   input: SaveProductInput
 ): Promise<ProductDTO> {
-  const existing = await prisma.product.findUnique({ where: { id } });
+  const existing = await getProductById(id);
   if (!existing) {
     throw new AppError("Không tìm thấy sản phẩm.", 404);
   }
@@ -171,24 +192,29 @@ export async function updateProduct(
   const fields = await listProductFields();
   const normalizedCustom = validateAndNormalizeCustomData(input.customData, fields);
 
-  const updated = await prisma.product.update({
-    where: { id },
-    data: {
+  const { data: updated, error } = await supabase
+    .from("products")
+    .update({
       name,
       price: input.price,
       customData: JSON.stringify(normalizedCustom),
-    },
-  });
+      updatedAt: new Date().toISOString(),
+    })
+    .eq("id", id)
+    .select("*")
+    .single();
 
-  return mapProduct(updated);
+  throwIfSupabaseError(error, "Không thể cập nhật sản phẩm.");
+  return mapProduct(updated as ProductRow);
 }
 
 export async function deleteProduct(id: string): Promise<{ deletedId: string }> {
-  const existing = await prisma.product.findUnique({ where: { id } });
+  const existing = await getProductById(id);
   if (!existing) {
     throw new AppError("Không tìm thấy sản phẩm để xóa.", 404);
   }
 
-  await prisma.product.delete({ where: { id } });
+  const { error } = await supabase.from("products").delete().eq("id", id);
+  throwIfSupabaseError(error, "Không thể xóa sản phẩm.");
   return { deletedId: id };
 }

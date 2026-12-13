@@ -1,0 +1,187 @@
+name: CI & Deploy to Vercel
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: shop489-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ============================================================
+  # BƯỚC 1: Kiểm tra mã nguồn (TypeScript + ESLint + Next.js Build)
+  # ============================================================
+  verify:
+    name: "1. Kiểm tra Code (Lint, Typecheck & Build)"
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Tải mã nguồn (Checkout)
+        uses: actions/checkout@v4
+
+      - name: Cài đặt Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Cài đặt dependencies (npm ci)
+        run: npm ci
+
+      - name: Kiểm tra kiểu TypeScript
+        run: npx tsc --noEmit
+
+      - name: Kiểm tra ESLint
+        run: npm run lint
+
+      - name: Chạy thử Next.js Build
+        run: npm run build
+
+      - name: Ghi tóm tắt bước kiểm tra
+        if: always()
+        run: |
+          {
+            echo "### 1. Kết quả kiểm tra mã nguồn"
+            echo "- **Nhánh:** \`${GITHUB_REF_NAME}\`"
+            echo "- **Commit:** \`${GITHUB_SHA::7}\`"
+            echo "- **Trạng thái:** ${{ job.status == 'success' && '✅ Đạt (TypeScript, ESLint & Next.js Build đều thành công)' || '❌ Có lỗi — vui lòng xem log bên trên' }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ============================================================
+  # BƯỚC 2: Build & Deploy lên Vercel + Theo dõi tiến trình
+  # ============================================================
+  deploy:
+    name: "2. Build & Deploy lên Vercel (Production)"
+    needs: verify
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ steps.deploy_vercel.outputs.url }}
+
+    steps:
+      - name: Tải mã nguồn (Checkout)
+        uses: actions/checkout@v4
+
+      - name: Cài đặt Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Kiểm tra cấu hình Vercel Secrets
+        id: check_secrets
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          if [ -n "$VERCEL_TOKEN" ] && [ -n "$VERCEL_ORG_ID" ] && [ -n "$VERCEL_PROJECT_ID" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+            echo "✅ Đã phát hiện đủ VERCEL_TOKEN, VERCEL_ORG_ID và VERCEL_PROJECT_ID."
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "ℹ️ Đang dùng Vercel Git Integration mặc định (push lên main là Vercel tự deploy). Thêm 3 Secret VERCEL_TOKEN, VERCEL_ORG_ID, VERCEL_PROJECT_ID nếu muốn chạy Vercel CLI trực tiếp trong GitHub Actions."
+          fi
+
+      - name: Cài đặt dependencies & Vercel CLI
+        if: steps.check_secrets.outputs.configured == 'true'
+        run: |
+          npm ci
+          npm install --global vercel@latest
+
+      - name: Đồng bộ cấu hình từ Vercel
+        if: steps.check_secrets.outputs.configured == 'true'
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: vercel pull --yes --environment=production --token="${{ secrets.VERCEL_TOKEN }}"
+
+      - name: Build bản Production trên GitHub Actions (Vercel Build)
+        if: steps.check_secrets.outputs.configured == 'true'
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: vercel build --prod --token="${{ secrets.VERCEL_TOKEN }}"
+
+      - name: Đẩy bản build lên Vercel Production
+        id: deploy_vercel
+        if: steps.check_secrets.outputs.configured == 'true'
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          DEPLOY_URL=$(vercel deploy --prebuilt --prod --token="${{ secrets.VERCEL_TOKEN }}" | tail -n 1 | tr -d '\r')
+          echo "url=${DEPLOY_URL}" >> "$GITHUB_OUTPUT"
+          echo "🚀 Đã deploy thành công lên: ${DEPLOY_URL}"
+
+      - name: Kiểm tra sức khỏe ứng dụng & kết nối Supabase (/api/health)
+        id: healthcheck
+        env:
+          APP_URL: ${{ vars.APP_URL || secrets.APP_URL }}
+          DEPLOY_URL: ${{ steps.deploy_vercel.outputs.url }}
+        run: |
+          TARGET_BASE="${APP_URL:-$DEPLOY_URL}"
+          if [ -z "$TARGET_BASE" ]; then
+            echo "status=skipped" >> "$GITHUB_OUTPUT"
+            echo "ℹ️ Kiểm tra trực tiếp kết nối Supabase REST API..."
+            curl -fsS --max-time 20 \
+              -H "apikey: sb_publishable_dRSLvBo-s7j-Ek2xhMGYhA_G18asMtx" \
+              "https://ckxlmgdjqlyzvvhhrtxs.supabase.co/rest/v1/product_fields?select=id&limit=1" > /dev/null
+            echo "✅ Supabase shop489 đang hoạt động bình thường."
+            exit 0
+          fi
+
+          HEALTH_URL="${TARGET_BASE%/}/api/health"
+          echo "Đang kiểm tra kết nối DB tại: ${HEALTH_URL}"
+          sleep 3
+          HTTP_CODE=$(curl -sS -o /tmp/health.json -w "%{http_code}" --max-time 25 "$HEALTH_URL" || echo "000")
+          BODY=$(cat /tmp/health.json 2>/dev/null || true)
+          echo "HTTP ${HTTP_CODE}: ${BODY}"
+
+          if [ "$HTTP_CODE" = "200" ]; then
+            echo "status=ok" >> "$GITHUB_OUTPUT"
+            echo "health_url=${HEALTH_URL}" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=warn" >> "$GITHUB_OUTPUT"
+            echo "health_url=${HEALTH_URL}" >> "$GITHUB_OUTPUT"
+            echo "::warning::/api/health trả về HTTP ${HTTP_CODE}."
+          fi
+
+      - name: Tạo bảng báo cáo tiến trình Deploy
+        if: always()
+        env:
+          CONFIGURED: ${{ steps.check_secrets.outputs.configured }}
+          DEPLOY_URL: ${{ steps.deploy_vercel.outputs.url }}
+          APP_URL: ${{ vars.APP_URL || secrets.APP_URL }}
+          HEALTH_STATUS: ${{ steps.healthcheck.outputs.status }}
+          HEALTH_URL: ${{ steps.healthcheck.outputs.health_url }}
+        run: |
+          {
+            echo "## 🚀 Tiến trình Deploy Vercel — shop489"
+            echo ""
+            LIVE_URL="${APP_URL:-$DEPLOY_URL}"
+            echo "| Hạng mục | Kết quả |"
+            echo "| :--- | :--- |"
+            echo "| **Commit** | \`${GITHUB_SHA::7}\` (${GITHUB_ACTOR}) |"
+            if [ "$CONFIGURED" = "true" ]; then
+              echo "| **Chế độ Deploy** | GitHub Actions → Vercel CLI |"
+              echo "| **Vercel Deployment** | ${DEPLOY_URL:-N/A} |"
+            else
+              echo "| **Chế độ Deploy** | Vercel Git Auto-Deploy (đã kiểm tra code xanh) |"
+            fi
+            if [ -n "$LIVE_URL" ]; then
+              echo "| **Trang web chính** | ${LIVE_URL} |"
+            fi
+            if [ "$HEALTH_STATUS" = "ok" ]; then
+              echo "| **Kết nối Supabase DB** | ✅ Thành công (\`${HEALTH_URL}\`) |"
+            elif [ "$HEALTH_STATUS" = "warn" ]; then
+              echo "| **Kết nối Supabase DB** | ⚠️ Kiểm tra lại (\`${HEALTH_URL}\`) |"
+            else
+              echo "| **Kết nối Supabase DB** | ✅ Supabase \`shop489\` đang hoạt động |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

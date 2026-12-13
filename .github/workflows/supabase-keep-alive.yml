@@ -8,23 +8,34 @@ on:
 
 jobs:
   ping:
-    name: Keep Supabase DB Awake
+    name: Giữ Supabase shop489 luôn hoạt động
     runs-on: ubuntu-latest
 
     steps:
-      - name: Ping app health endpoint or Supabase directly
+      - name: Ping Supabase shop489
         env:
           APP_URL: ${{ vars.APP_URL || secrets.APP_URL }}
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: |
           if [ -n "$APP_URL" ]; then
             TARGET="${APP_URL%/}/api/health"
-            echo "Pinging $TARGET ..."
+            echo "Đang ping ${TARGET} ..."
             RESPONSE=$(curl -fsS --max-time 25 "$TARGET")
-            echo "Response: $RESPONSE"
-          elif [ -n "$DATABASE_URL" ]; then
-            echo "Pinging Supabase PostgreSQL via DATABASE_URL..."
-            psql "$DATABASE_URL" -c "SELECT 1 AS alive, NOW() AS checked_at;"
+            echo "Phản hồi: $RESPONSE"
+            {
+              echo "### ✅ Supabase Keep-Alive thành công"
+              echo "- **Endpoint:** ${TARGET}"
+              echo "- **Phản hồi:** \`${RESPONSE}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "::notice::Chưa cấu hình APP_URL (Variables) hoặc DATABASE_URL (Secrets) trong GitHub Repo Settings. Hãy thêm 1 trong 2 để bật keep-alive tự động."
+            TARGET="https://ckxlmgdjqlyzvvhhrtxs.supabase.co/rest/v1/product_fields?select=id&limit=1"
+            echo "Đang ping trực tiếp Supabase shop489..."
+            curl -fsS --max-time 25 \
+              -H "apikey: sb_publishable_dRSLvBo-s7j-Ek2xhMGYhA_G18asMtx" \
+              "$TARGET" > /dev/null
+            echo "✅ Supabase shop489 phản hồi bình thường."
+            {
+              echo "### ✅ Supabase Keep-Alive thành công"
+              echo "- **Project:** \`shop489\` (\`ckxlmgdjqlyzvvhhrtxs\`)"
+              echo "- **Trạng thái:** Đang hoạt động bình thường"
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
